@@ -48,16 +48,15 @@ size_t nSourceSize;
 LPTSTR GetWholeFileName(LPFILECONTENT lpStartFC, size_t cchExtra)
 {
     LPFILECONTENT lpFC;
-    LPFILECONTENT lpCurrentFC;
-    LPFILECONTENT * lpFCs;
     LPTSTR lpszName;
     LPTSTR lpszTail;
-    LPTSTR lpszOrig;
     size_t cchName;
+    BOOL fHaveComponent;
 
     cchName = 0;
     for (lpFC = lpStartFC; NULL != lpFC; lpFC = lpFC->lpFatherFC) {
         if (NULL != lpFC->lpszFileName) {
+            if (lpFC->cchFileName >= (size_t)-1 - cchName) return NULL;
             cchName += lpFC->cchFileName + 1;  // +1 char for backslash or NULL char
         }
     }
@@ -65,47 +64,24 @@ LPTSTR GetWholeFileName(LPFILECONTENT lpStartFC, size_t cchExtra)
         cchName++;
     }
 
+    if (cchExtra > (size_t)-1 - cchName ||
+        cchName + cchExtra > (size_t)-1 / sizeof(TCHAR)) return NULL;
     lpszName = MYALLOC0((cchName + cchExtra) * sizeof(TCHAR));
+    if (NULL == lpszName) return NULL;
 
-    lpszOrig = &lpszName[0];
-    lpszTail = &lpszName[0];
-
-    lpCurrentFC = lpStartFC;
-
-    while (NULL != lpCurrentFC->lpFatherFC) { 
-		lpCurrentFC->lpFatherFC->lpPrevFC = lpCurrentFC;
-		lpCurrentFC = lpCurrentFC->lpFatherFC;
-    }
-
-    TCHAR delim;
-
-    for (lpFC = lpCurrentFC; NULL != lpFC; lpFC = lpFC->lpPrevFC) {
+    // Build backwards from the requested node; do not modify shared tree links.
+    lpszTail = lpszName + cchName - 1;
+    fHaveComponent = FALSE;
+    for (lpFC = lpStartFC; NULL != lpFC; lpFC = lpFC->lpFatherFC) {
         if (NULL != lpFC->lpszFileName) {
-            cchName = lpFC->cchFileName;
-			_tcsncpy_s(lpszName, cchName + 1, lpFC->lpszFileName, cchName);
-            if (NULL != lpFC->lpPrevFC) {
-                delim = (TCHAR)'\\';
-            }
-            else {
-                delim = (TCHAR)'\0';
-            }
-            lpszName += cchName + 1;
-            lpszTail += cchName;
-            *lpszTail++ = delim;
+            if (fHaveComponent) *--lpszTail = (TCHAR)'\\';
+            lpszTail -= lpFC->cchFileName;
+            memcpy(lpszTail, lpFC->lpszFileName, lpFC->cchFileName * sizeof(TCHAR));
+            fHaveComponent = TRUE;
         }
     }
-     
-    //for (lpFC = lpStartFC; NULL != lpFC; lpFC = lpFC->lpFatherFC) {
-    //    if (NULL != lpFC->lpszFileName) {
-    //        cchName = lpFC->cchFileName;
-    //        _tcsncpy_s(lpszTail -= cchName, cchName + 1, lpFC->lpszFileName, cchName);
-    //        if (lpszTail > lpszName) {
-    //            *--lpszTail = (TCHAR)'\\';
-    //        }
-    //    }
-    //}
 
-    return lpszOrig;
+    return lpszName;
 }
 
 //--------------------------------------------------
@@ -231,8 +207,11 @@ VOID CompareFiles(LPFILECONTENT lpStartFC1, LPFILECONTENT lpStartFC2)
                         lpFC2->fFileMatch = ISUNKNOWNAFTER;
                     }
                     else if (!lpFC1->nChkSumUnknown && !lpFC2->nChkSumUnknown
-                        && 0 == _tcsicmp(lpFC1->nChkSum, lpFC2->nChkSum)) {
-                        lpFC2->fFileMatch = ISMATCH;
+                        && 0 != _tcsicmp(lpFC1->nChkSum, lpFC2->nChkSum)) {
+                        lpFC2->fFileMatch = ISMODI;
+                        CompareResult.stcChanged.cFiles++;
+                        CompareResult.stcModified.cFiles++;
+                        CreateNewResult(FILEMODI, lpFC1, lpFC2);
                     } else {
                         lpFC2->fFileMatch = ISMATCH;
                     }
@@ -374,7 +353,7 @@ VOID CompareHeadFiles(LPHEADFILE lpStartHF1, LPHEADFILE lpStartHF2)
 // ----------------------------------------------------------------------
 // Get file snap shot
 // ----------------------------------------------------------------------
-VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherFC, LPFILECONTENT* lplpCaller)
+VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherFC, LPFILECONTENT* lplpCaller, HANDLE hCancelEvent)
 {
     LPFILECONTENT lpFC;
     HANDLE hFile;
@@ -421,6 +400,14 @@ VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherF
                     }
                     return;
                 }
+            }
+
+            if (WaitForSingleObject(hCancelEvent, 0) == WAIT_OBJECT_0) {
+                FreeAllFileContents(lpFatherFC);
+                if (NULL != lpszFindFileName) {
+                    MYFREE(lpszFindFileName);
+                }
+                return;
             }
 
             hFile = FindFirstFile(lpszFullName, &FindData);
@@ -479,6 +466,14 @@ VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherF
                 }
             }
 
+            if (WaitForSingleObject(hCancelEvent, 0) == WAIT_OBJECT_0) {
+                FreeAllFileContents(lpFatherFC);
+                if (NULL != lpszFindFileName) {
+                    MYFREE(lpszFindFileName);
+                }
+                return;
+            }
+
             // Remove previously added backslash (if any)
             lpszFindFileName[lpFatherFC->cchFileName] = (TCHAR)'\0';
 
@@ -505,6 +500,9 @@ VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherF
             lpFatherFC->nFileSizeLow = FindData.nFileSizeLow;
             lpFatherFC->nFileSizeHigh = FindData.nFileSizeHigh;
             lpFatherFC->nFileAttributes = FindData.dwFileAttributes;
+
+            // Get checksum
+            GetFileChecksum(lpFatherFC, FindData);
 
             // Set "lpFirstSubFC" pointer for storing the first child's pointer
             lplpCaller = &lpFatherFC->lpFirstSubFC;
@@ -607,16 +605,11 @@ VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherF
         lpFC->nFileSizeLow = FindData.nFileSizeLow;
         lpFC->nFileSizeHigh = FindData.nFileSizeHigh;
         lpFC->nFileAttributes = FindData.dwFileAttributes;
-        if (ISFILE(FindData.dwFileAttributes)) {
-            LPTSTR lpszFullFileName = GetWholeFileName(lpFC, 0);
 
-            lpFC->nChkSum = ChecksumFromFile(lpszFullFileName, TEXT("sha256"));
-            lpFC->nChkSumUnknown = (0 != _tcscmp(lpFC->nChkSum, TEXT("")) ? FALSE : TRUE);
-        }
-        else {
-            lpFC->nChkSum = TEXT("");
-            lpFC->nChkSumUnknown = TRUE;
-        }
+        /*ZeroMemory(lpFC->nChkSum, _tcslen(lpFC->nChkSum));*/
+        lpFC->nChkSum = TEXT("");
+
+        GetFileChecksum(lpFC, FindData);
 
         // Update counters display
         nCurrentTime = GetTickCount();
@@ -631,7 +624,7 @@ VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherF
             if (NULL == lpszFullName) {
                 lpszFullName = GetWholeFileName(lpFC, 4);  // +4 for "\*.*" search (in recursive call)
             }
-            GetFilesSnap(lpShot, lpszFullName, lpFC, &lpFC->lpFirstSubFC);
+            GetFilesSnap(lpShot, lpszFullName, lpFC, &lpFC->lpFirstSubFC, hCancelEvent);
         }
 
         if (NULL != lpszFullName) {
@@ -644,11 +637,25 @@ VOID GetFilesSnap(LPREGSHOT lpShot, LPTSTR lpszFullName, LPFILECONTENT lpFatherF
     FindClose(hFile);
 }
 
+VOID GetFileChecksum(LPFILECONTENT lpFC, WIN32_FIND_DATA findData)
+{
+    if (ISFILE(FindData.dwFileAttributes)) {
+        LPTSTR lpszFullFileName = GetWholeFileName(lpFC, 0);
+
+        lpFC->nChkSum = ChecksumFromFile(lpszFullFileName, TEXT("sha256"));
+        lpFC->nChkSumUnknown = (0 != _tcscmp(lpFC->nChkSum, TEXT("")) ? FALSE : TRUE);
+    }
+    else {
+        lpFC->nChkSum = TEXT("");
+        lpFC->nChkSumUnknown = TRUE;
+    }
+}
+
 
 // ----------------------------------------------------------------------
 // File Shot Engine
 // ----------------------------------------------------------------------
-VOID FileShot(LPREGSHOT lpShot)
+VOID FileShot(LPREGSHOT lpShot, HANDLE hCancelEvent)
 {
 #ifdef _WINDOWS
     UINT cchExtDir;
@@ -693,7 +700,7 @@ VOID FileShot(LPREGSHOT lpShot)
                     *lplpHFPrev = lpHF;
                     lplpHFPrev = &lpHF->lpBrotherHF;
 
-                    GetFilesSnap(lpShot, lpszSubExtDir, NULL, &lpHF->lpFirstFC);
+                    GetFilesSnap(lpShot, lpszSubExtDir, NULL, &lpHF->lpFirstFC, hCancelEvent);
                 }
 
                 lpszSubExtDir = &lpszExtDir[i + 1];
@@ -758,7 +765,7 @@ VOID SaveFiles(LPREGSHOT lpShot, LPFILECONTENT lpFC, DWORD nFPFatherFile, DWORD 
         sFC.nFileSizeLow = lpFC->nFileSizeLow;
         sFC.nFileSizeHigh = lpFC->nFileSizeHigh;
         sFC.nFileAttributes = lpFC->nFileAttributes;
-        sFC.nChkSum = lpFC->nChkSum;
+        sFC.nChkSum   = lpFC->nChkSum;
 
         // Set file positions of the relatives inside the tree
 #ifdef _UNICODE
@@ -943,8 +950,7 @@ VOID LoadFiles(LPREGSHOT lpShot, DWORD ofsFile, LPFILECONTENT lpFatherFC, LPFILE
                 continue;  // ignore this entry and continue with next brother file
             }
             MYFREE(lpszFullName);
-        }
-
+        } 
         // Copy pointer to current file into caller's pointer
         if (NULL != lplpCaller) {
             *lplpCaller = lpFC;

@@ -1009,6 +1009,8 @@ BOOL OutputComparisonResult(VOID)
     LPTSTR lpszDestFileName;
     DWORD  nBufferSize = 2048;
     size_t cchString;
+    TCHAR  szComment[COMMENTLENGTH];
+    BOOL   fJSONSuccess = TRUE;
 
     // Setup GUI for saving...
     cEnd = CompareResult.stcChanged.cAll;
@@ -1084,15 +1086,21 @@ BOOL OutputComparisonResult(VOID)
     if (fAsHTML) {
         WriteHTMLBegin();
     }
-    else {
-        WriteFile(hFile, lpszProgramName, (DWORD)(_tcslen(lpszProgramName)), &NBW, NULL);
-        WriteFile(hFile, lpszCRLF, (DWORD)(_tcslen(lpszCRLF)), &NBW, NULL);
+    else {  
+        // Write UTF-8 BOM so Notepad recognizes UTF-8, then write program name + CRLF as UTF-8
+        {
+            const unsigned char utf8bom[] = {0xEF, 0xBB, 0xBF};
+            WriteFile(hFile, utf8bom, (DWORD)sizeof(utf8bom), &NBW, NULL);
+        }
+        WriteTStrAsUTF8(lpszProgramName);
+        WriteTStrAsUTF8(lpszCRLF);
     }
 
     //_asm int 3;
 #ifdef _WINDOWS
     GetDlgItemText(hWnd, IDC_EDITCOMMENT, lpszBuffer, COMMENTLENGTH);  // length incl. NULL character
 #endif
+    _tcscpy_s(szComment, _countof(szComment), lpszBuffer);
     WriteTitle(asLangTexts[iszTextComments].lpszText, lpszBuffer, fAsHTML);
 
     _sntprintf_s(lpszBuffer, nBufferSize, nBufferSize, TEXT("%04d-%02d-%02d %02d:%02d:%02d, %04d-%02d-%02d %02d:%02d:%02d\0"),
@@ -1193,6 +1201,18 @@ BOOL OutputComparisonResult(VOID)
     // Close file
     CloseHandle(hFile);
 
+    if (fAsHTML) {
+        TCHAR szJSONFileName[EXTDIRLEN];
+        size_t cchBase = _tcslen(lpszDestFileName) - _tcslen(lpszExtension);
+
+        if (0 != _tcscpy_s(szJSONFileName, _countof(szJSONFileName), lpszDestFileName) ||
+            0 != _tcscpy_s(szJSONFileName + cchBase, _countof(szJSONFileName) - cchBase, TEXT(".json")) ||
+            !WriteJSONReport(szJSONFileName, szComment)) {
+            ErrMsg(asLangTexts[iszTextErrorCreateFile].lpszText);
+            fJSONSuccess = FALSE;
+        }
+    }
+
 #ifdef _WINDOWS
     if (32 >= (size_t)ShellExecute(hWnd, TEXT("open"), lpszDestFileName, NULL, NULL, SW_SHOW)) {
         ErrMsg(asLangTexts[iszTextErrorExecViewer].lpszText);
@@ -1202,7 +1222,7 @@ BOOL OutputComparisonResult(VOID)
 
     UI_ShowHideProgressBar(SW_HIDE);
 
-    return TRUE;
+    return fJSONSuccess;
 }
 
 
@@ -1334,7 +1354,7 @@ VOID FreeShot(LPREGSHOT lpShot)
 // ----------------------------------------------------------------------
 // Get registry snap shot
 // ----------------------------------------------------------------------
-LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyName, LPKEYCONTENT lpFatherKC, LPKEYCONTENT* lplpCaller)
+LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyName, LPKEYCONTENT lpFatherKC, LPKEYCONTENT* lplpCaller, HANDLE hCancelEvent)
 {
     LPKEYCONTENT lpKC;
     DWORD cSubKeys;
@@ -1391,7 +1411,8 @@ LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyNa
             NULL,
             NULL
         );
-        if (ERROR_SUCCESS != nErrNo) {
+
+        if (ERROR_SUCCESS != nErrNo || WaitForSingleObject(hCancelEvent, 0) == WAIT_OBJECT_0) {
             // TODO: process/protocol issue in some way, do not silently ignore it (at least in Debug builds)
             FreeAllKeyContents(lpKC);
             return NULL;
@@ -1433,10 +1454,14 @@ LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyNa
             // Get registry key values
             lplpVCPrev = &lpKC->lpFirstVC;
             for (i = 0; ; i++) {
+                if (hCancelEvent && WaitForSingleObject(hCancelEvent, 0) == WAIT_OBJECT_0) {
+                    break;
+                }
+
                 // Enumerate value
                 /* nStringBufferSize is maintained in bytes by AdjustBuffer; RegEnumValue
                    expects the size in TCHARs, so convert bytes -> TCHAR count. */
-                cchValueName = (DWORD)(nStringBufferSize / sizeof(TCHAR));
+                cchValueName = (DWORD)TCHAR_CAPACITY_FROM_BYTES(nStringBufferSize);
                 cbValueData = (DWORD)nDataBufferSize;   
                 nErrNo = RegEnumValue(hRegKey, i,
                     lpStringBuffer,
@@ -1563,7 +1588,7 @@ LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyNa
 #endif
 
                 // Enumerate sub key
-                cchSubKeyName = (DWORD)nStringBufferSize;
+                cchSubKeyName = (DWORD)TCHAR_CAPACITY_FROM_BYTES(nStringBufferSize);
                 nErrNo = RegEnumKeyEx(hRegKey, i,
                     lpStringBuffer,
                     &cchSubKeyName,  // in TCHARs; in *including* and out *excluding* NULL char
@@ -1611,7 +1636,7 @@ LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyNa
                 continue;
             }
 
-            lpKCSub = GetRegistrySnap(lpShot, hRegSubKey, lpszRegSubKeyName, lpKC, lplpKCPrev);
+            lpKCSub = GetRegistrySnap(lpShot, hRegSubKey, lpszRegSubKeyName, lpKC, lplpKCPrev, hCancelEvent);
             RegCloseKey(hRegSubKey);
 
             // Set "lpBrotherKC" pointer for storing the next brother's pointer
@@ -1628,7 +1653,7 @@ LPKEYCONTENT GetRegistrySnap(LPREGSHOT lpShot, HKEY hRegKey, LPTSTR lpszRegKeyNa
 // ----------------------------------------------------------------------
 // Shot Engine
 // ----------------------------------------------------------------------
-VOID Shot(LPREGSHOT lpShot)
+VOID Shot(LPREGSHOT lpShot, HANDLE hCancelEvent)
 {
     DWORD cchString;
 
@@ -1663,7 +1688,7 @@ VOID Shot(LPREGSHOT lpShot)
     _tprintf(_T("\tGetRegistrySnap HKEY_LOCAL_MACHINE...\n"));
 #endif
     // Take HKLM registry shot
-    GetRegistrySnap(lpShot, HKEY_LOCAL_MACHINE, lpszHKLMShort, NULL, &lpShot->lpHKLM);
+    GetRegistrySnap(lpShot, HKEY_LOCAL_MACHINE, lpszHKLMShort, NULL, &lpShot->lpHKLM,   hCancelEvent);
 #ifdef _CONSOLE
     UI_ShowHideCounters(SW_HIDE);
 #endif
@@ -1677,7 +1702,7 @@ VOID Shot(LPREGSHOT lpShot)
     _tprintf(_T("\tGetRegistrySnap HKEY_USERS...\n"));
 #endif
     // Take HKU registry shot
-    GetRegistrySnap(lpShot, HKEY_USERS, lpszHKUShort, NULL, &lpShot->lpHKU);
+    GetRegistrySnap(lpShot, HKEY_USERS, lpszHKUShort, NULL, &lpShot->lpHKU, hCancelEvent);
 #ifdef _CONSOLE
     UI_ShowHideCounters(SW_HIDE);
 #endif
@@ -1694,7 +1719,7 @@ VOID Shot(LPREGSHOT lpShot)
 #ifdef _WINDOWS
     if (1 == SendMessage(GetDlgItem(hWnd, IDC_CHECKDIR), BM_GETCHECK, (WPARAM)0, (LPARAM)0)) {
 #endif
-        FileShot(lpShot);
+        FileShot(lpShot, hCancelEvent);
 
         // Update counters display (dirs/files final)
         nCurrentTime = GetTickCount();
@@ -3028,6 +3053,7 @@ VOID SaveShot(LPREGSHOT lpShot)
             return FALSE;
         }
 
+         
         // Compare time stamps of shots
         SystemTimeToFileTime(&(Shot1.systemtime), &ftime1);
         SystemTimeToFileTime(&(Shot2.systemtime), &ftime2);

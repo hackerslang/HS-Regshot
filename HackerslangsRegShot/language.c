@@ -132,6 +132,9 @@ VOID SetTextsToDefaultLanguage(VOID)
     asLangTexts[iszTextShotsNotChronological].lpszText = TEXT("Shots not in chronological order.");
     asLangTexts[iszTextQuestionSwapShots].lpszText = TEXT("Do you want to swap?");
 
+	asLangTexts[iszTextMenuCancel].lpszText = TEXT("&Cancel");
+
+
     // Set language and "translator"
     lpszLanguage = MYALLOC0(SIZEOF_SINGLE_LANGUAGENAME * sizeof(TCHAR));
     if (!lpszLanguage) { /* handle OOM */ }

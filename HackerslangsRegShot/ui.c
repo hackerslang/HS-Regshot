@@ -196,6 +196,14 @@ VOID UI_RemoveHourGlassCursor(VOID)
 
 #ifdef _WINDOWS
 // ----------------------------------------------------------------------
+// Enable and disable cancel button when background thread runs
+// ----------------------------------------------------------------------
+VOID UI_EnableCancelButton(BOOL fEnable)
+{
+	EnableWindow(GetDlgItem(hWnd, IDC_CANCEL2), fEnable);
+}
+
+// ----------------------------------------------------------------------
 // Enable and disable buttons depending on status
 // ----------------------------------------------------------------------
 VOID UI_EnableMainButtons(VOID)
@@ -269,8 +277,7 @@ VOID UI_CreateShotPopupMenu(VOID)
         EnableMenuItem(hMenu, IDM_SHOTONLY, MF_BYCOMMAND | MF_GRAYED);
         EnableMenuItem(hMenu, IDM_SHOTSAVE, MF_BYCOMMAND | MF_GRAYED);
         EnableMenuItem(hMenu, IDM_LOAD, MF_BYCOMMAND | MF_GRAYED);
-    }
-    else {
+    } else {
         nIDDefault = IDM_SHOTONLY;
         EnableMenuItem(hMenu, IDM_CLEAR, MF_BYCOMMAND | MF_GRAYED);
         EnableMenuItem(hMenu, IDM_SAVE, MF_BYCOMMAND | MF_GRAYED);

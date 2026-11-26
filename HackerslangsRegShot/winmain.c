@@ -27,8 +27,7 @@
 #pragma comment(lib, "ComCtl32.lib")
 
 static HANDLE g_hWorkerThread = NULL;
-static HANDLE g_hWorkerCancelEvent = NULL;
-
+static BOOL g_fWorkerCancelRequested = FALSE;
 
 /*
     Define window title for main with version, revision, etc. (see version.rc.h for title structure)
@@ -77,7 +76,6 @@ BROWSEINFO BrowseInfo1;  // BrowseINFO struct
 #ifdef USEHEAPALLOC_DANGER
 HANDLE hHeap;  // 1.8.2
 #endif
- 
 
 
 #ifdef _WINDOWS
@@ -190,10 +188,22 @@ BOOL CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
                 }
                 MYFREE(data);
                 return(TRUE);
+            case FUNC_LOAD:
+                UI_EnableMainButtons();
+                MessageBeep(0xffffffff);
+                if (lpMenuShot->fFilled) {
+                    DisplayShotInfo(hDlg, lpMenuShot);
+                }
+                if (CheckShotsChronology(hDlg)) {
+                    UI_EnableMainButtons();
+                }
+                MYFREE(data);
+                return(TRUE);
             default:
                 MessageBox(hDlg, TEXT("Worker operation completed."), TEXT("Info"), MB_OK | MB_ICONINFORMATION);
                 return(TRUE);
         }
+        UI_EnableCancelButton(FALSE);
         return TRUE;
     }
     case WM_COMMAND:
@@ -205,7 +215,7 @@ BOOL CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_LEFTBUTTON, rect.left + 10, rect.top + 10, 0, hDlg, NULL);
             DestroyMenu(hMenu);
             return(TRUE);
-
+        
         case IDC_2NDSHOT:  // Button: "2nd Shot"
             lpMenuShot = &Shot2;  // Popup window messages are for 2nd Shot
             UI_CreateShotPopupMenu();
@@ -215,34 +225,33 @@ BOOL CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             return(TRUE);
                                             
         case IDM_SHOTONLY:  // Shot Popup Menu: "Shot"
-			CreateWorkerThread(hWnd, FUNC_SHOTONLY, (void*)lpMenuShot, g_hWorkerCancelEvent);
+            UI_EnableCancelButton(TRUE);
+            g_fWorkerCancelRequested = FALSE;
+            INIT_WorkerCancelEvent();
+			CreateWorkerThread(hWnd, FUNC_SHOTONLY, (VOID*)lpMenuShot, g_hWorkerCancelEvent);
             EnableWindow(GetDlgItem(hDlg, IDC_QUIT), TRUE);
             UI_EnableMainButtons();
             return(TRUE);
 
         case IDM_SHOTSAVE:
-	        CreateWorkerThread(hWnd, FUNC_SHOTSAVE, (void*)lpMenuShot, g_hWorkerCancelEvent);
+            UI_EnableCancelButton(TRUE);
+            g_fWorkerCancelRequested = FALSE;
+            INIT_WorkerCancelEvent();
+	        CreateWorkerThread(hWnd, FUNC_SHOTSAVE, (VOID*)lpMenuShot, g_hWorkerCancelEvent);
             EnableWindow(GetDlgItem(hDlg, IDC_QUIT), TRUE);
             UI_EnableMainButtons();
             return(TRUE);
 
         case IDM_LOAD:  // Shot Popup Menu: "Load..."
-            UI_SetHourGlassCursor();
-            LoadShot(lpMenuShot);
-            UI_RemoveHourGlassCursor();
-            UI_EnableMainButtons();
-            MessageBeep(0xffffffff);
-            if (lpMenuShot->fFilled) {
-                DisplayShotInfo(hDlg, lpMenuShot);
-            }
-            if (CheckShotsChronology(hDlg)) {
-                UI_EnableMainButtons();
-            }
+			UI_EnableCancelButton(TRUE);
+            g_fWorkerCancelRequested = FALSE;
+            INIT_WorkerCancelEvent();
+            CreateWorkerThread(hWnd, FUNC_LOAD, (VOID*)lpMenuShot, g_hWorkerCancelEvent);
             return(TRUE);
 
         case IDM_SAVE:  // Shot Popup Menu: "Save..."
             UI_SetHourGlassCursor();
-            SaveShot(lpMenuShot);
+            SaveShot(lpMenuShot, g_hWorkerCancelEvent);
             UI_RemoveHourGlassCursor();
             UI_EnableMainButtons();
             MessageBeep(0xffffffff);
@@ -383,6 +392,14 @@ BOOL CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             PostQuitMessage(0);
             return(TRUE);
 
+		case IDC_CANCEL2:  // Button: Cancel
+			if (g_hWorkerCancelEvent) {
+                g_fWorkerCancelRequested = TRUE;
+				SetEvent(g_hWorkerCancelEvent);
+			}
+
+			return(TRUE);
+
         case IDC_BROWSE1: {  // Button: Scan dirs
             LPITEMIDLIST lpidlist;
             size_t nLenExtDir;
@@ -478,8 +495,9 @@ BOOL CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             MYFREE(lpszAboutBox);
             return(TRUE);
         }
-        }
     }
+    }
+
     return(FALSE);
 }
 

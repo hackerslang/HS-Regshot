@@ -21,6 +21,7 @@
 #define REGSHOT_CHECKSUM_H
 #pragma once
 
+
 #include "common.h"
 #include "sha256.h"
 #include "sha512.h"

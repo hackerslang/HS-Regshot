@@ -138,7 +138,11 @@ extern HANDLE hHeap;
 #define SIZEOF_CHRONOBOX                    4096
 #define MAX_RESULT_STRINGS                  10
 #define SIZEOF_RESULT_DATA                  512
+#define TCHAR_CAPACITY_FROM_BYTES(bytes)    ((bytes) / sizeof(TCHAR))
 
+extern HANDLE g_hWorkerCancelEvent;
+extern int g_hFunc;
+extern int g_nShot;
 
 // Struct used for counts of keys, values, dirs and files
 struct _COUNTS {
@@ -521,16 +525,17 @@ VOID    UI_UpdateProgressBar(VOID);
 #ifdef _WINDOWS
 VOID    UI_SetHourGlassCursor(VOID);
 VOID    UI_RemoveHourGlassCursor(VOID);
+VOID    UI_EnableCancelButton(BOOL fEnable);
 VOID    UI_EnableMainButtons(VOID);
 VOID    UI_CreateShotPopupMenu(VOID);
 VOID    UI_CreateComparePopupMenu(VOID);
 #endif
 
-VOID    Shot(LPREGSHOT lpShot);
+VOID    Shot(LPREGSHOT lpShot, HANDLE hCancelEvent);
 VOID    CompareShots(VOID);
 BOOL    OutputComparisonResult(VOID);
 #ifdef _WINDOWS
-VOID    SaveShot(LPREGSHOT lpShot);
+VOID    SaveShot(LPREGSHOT lpShot,HANDLE hCancelEvent);
 #endif
 #ifdef _CONSOLE
 VOID    SaveShot(LPREGSHOT lpShot, TCHAR* filepath);
@@ -540,12 +545,14 @@ VOID    FreeCompareResult(void);
 VOID    FreeShot(LPREGSHOT lpShot);
 VOID    FreeAllHeadFiles(LPHEADFILE lpHF);
 VOID    ClearRegKeyMatchFlags(LPKEYCONTENT lpKC);
-VOID    FileShot(LPREGSHOT lpShot);
+VOID    FileShot(LPREGSHOT lpShot, HANDLE hCancelEvent);
+VOID    GetFileChecksum(LPFILECONTENT lpFC, WIN32_FIND_DATA findData);
 LPTSTR  GetWholeFileName(LPFILECONTENT lpStartFC, size_t cchExtra);
 BOOL    ReplaceInvalidFileNameChars(LPTSTR lpszFileName);
 VOID    ErrMsg(LPTSTR lpszErrMsg);
 VOID    WriteTableHead(LPTSTR lpszText, DWORD nCount, BOOL fAsHTML);
 VOID    WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUseColor);
+BOOL    WriteJSONReport(LPCTSTR lpszFileName, LPCTSTR lpszComment);
 VOID    WriteTitle(LPTSTR lpszTitle, LPTSTR lpszValue, BOOL fAsHTML);
 VOID    WriteHTMLBegin(void);
 VOID    WriteHTMLEnd(void);
@@ -631,6 +638,9 @@ enum eLangTexts {
     iszTextChronology,
     iszTextShotsNotChronological,
     iszTextQuestionSwapShots,
+    //
+    iszTextMenuCancel,
+
     // ATTENTION: add new language strings before this line, the last line is used to determine the count
     cLangStrings
 };

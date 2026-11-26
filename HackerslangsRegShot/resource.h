@@ -73,6 +73,9 @@
 #define IDM_COMPARE                     1056
 #define IDM_COMPAREOUTPUT               1057
 #define IDM_OUTPUT                      1058
+#define IDM_CANCEL                      1059
+#define IDC_CANCEL						1060
+
 
 // Next default values for new objects
 //

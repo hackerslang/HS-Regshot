@@ -61,6 +61,229 @@ HANDLE hFile;  // Handle of file regshot use
 // ----------------------------------------------------------------------
 
 // ----------------------------------------------------------------------
+VOID WriteTStrAsUTF8(LPCTSTR lpsz)
+{
+    if (NULL == lpsz) return;
+
+#ifdef _UNICODE
+    // convert whole NUL-terminated wide string to UTF-8 and write (omit terminating NUL)
+    int required = WideCharToMultiByte(CP_UTF8, 0, lpsz, -1, NULL, 0, NULL, NULL);
+    if (required > 1) {
+        char* buf = (char*)malloc((size_t)required);
+        if (buf) {
+            WideCharToMultiByte(CP_UTF8, 0, lpsz, -1, buf, required, NULL, NULL);
+            // write bytes without terminating NUL
+            WriteFile(hFile, buf, (DWORD)(required - 1), &NBW, NULL);
+            free(buf);
+        }
+    }
+    // ANSI build: write raw bytes
+#else
+    WriteFile(hFile, lpsz, (DWORD)strlen(lpsz), &NBW, NULL);
+#endif
+}
+
+VOID WriteTStrCountAsUTF8(LPCTSTR lpsz, size_t nChars)
+{
+    if (NULL == lpsz || 0 == nChars) return;
+
+#ifdef _UNICODE
+    // Convert exactly nChars wide characters (no terminating NUL) to UTF-8
+    int required = WideCharToMultiByte(CP_UTF8, 0, lpsz, (int)nChars, NULL, 0, NULL, NULL);
+    if (required > 0) {
+        char* buf = (char*)malloc((size_t)required);
+        if (buf) {
+            WideCharToMultiByte(CP_UTF8, 0, lpsz, (int)nChars, buf, required, NULL, NULL);
+            WriteFile(hFile, buf, (DWORD)required, &NBW, NULL);
+            free(buf);
+        }
+    }
+#else
+    // ANSI build: each TCHAR is a single byte
+    WriteFile(hFile, lpsz, (DWORD)nChars, &NBW, NULL);
+#endif
+}
+
+typedef struct _JSONWRITER {
+    HANDLE hOutput;
+    BOOL fSuccess;
+} JSONWRITER;
+
+static VOID WriteJSONBytes(JSONWRITER* lpWriter, const char* text, DWORD length)
+{
+    DWORD written;
+
+    if (lpWriter->fSuccess && length != 0 &&
+        (!WriteFile(lpWriter->hOutput, text, length, &written, NULL) || written != length)) {
+        lpWriter->fSuccess = FALSE;
+    }
+}
+
+static VOID WriteJSONLiteral(JSONWRITER* lpWriter, const char* text)
+{
+    WriteJSONBytes(lpWriter, text, (DWORD)strlen(text));
+}
+
+static VOID WriteJSONString(JSONWRITER* lpWriter, LPCTSTR text)
+{
+    const WCHAR* wideText;
+    WCHAR* allocatedWide = NULL;
+    char* utf8;
+    int length;
+    size_t i, start;
+
+    if (NULL == text) {
+        WriteJSONLiteral(lpWriter, "null");
+        return;
+    }
+#ifdef _UNICODE
+    wideText = text;
+#else
+    length = MultiByteToWideChar(CP_ACP, 0, text, -1, NULL, 0);
+    if (length == 0 || NULL == (allocatedWide = MYALLOC(length * sizeof(WCHAR))) ||
+        0 == MultiByteToWideChar(CP_ACP, 0, text, -1, allocatedWide, length)) {
+        if (NULL != allocatedWide) MYFREE(allocatedWide);
+        lpWriter->fSuccess = FALSE;
+        return;
+    }
+    wideText = allocatedWide;
+#endif
+    length = WideCharToMultiByte(CP_UTF8, 0, wideText, -1, NULL, 0, NULL, NULL);
+    utf8 = length > 0 ? MYALLOC(length) : NULL;
+    if (NULL == utf8 || 0 == WideCharToMultiByte(CP_UTF8, 0, wideText, -1, utf8, length, NULL, NULL)) {
+        if (NULL != utf8) MYFREE(utf8);
+        if (NULL != allocatedWide) MYFREE(allocatedWide);
+        lpWriter->fSuccess = FALSE;
+        return;
+    }
+    if (NULL != allocatedWide) MYFREE(allocatedWide);
+
+    WriteJSONLiteral(lpWriter, "\"");
+    start = 0;
+    for (i = 0; i < (size_t)length - 1; i++) {
+        unsigned char ch = (unsigned char)utf8[i];
+        if (ch < 0x20 || ch == '"' || ch == '\\') {
+            char escape[7];
+            WriteJSONBytes(lpWriter, utf8 + start, (DWORD)(i - start));
+            if (ch == '"' || ch == '\\') {
+                escape[0] = '\\';
+                escape[1] = (char)ch;
+                WriteJSONBytes(lpWriter, escape, 2);
+            }
+            else {
+                sprintf_s(escape, sizeof(escape), "\\u%04x", (unsigned int)ch);
+                WriteJSONBytes(lpWriter, escape, 6);
+            }
+            start = i + 1;
+        }
+    }
+    WriteJSONBytes(lpWriter, utf8 + start, (DWORD)(i - start));
+    WriteJSONLiteral(lpWriter, "\"");
+    MYFREE(utf8);
+}
+
+static VOID WriteJSONShot(JSONWRITER* lpWriter, LPREGSHOT lpShot)
+{
+    TCHAR dateTime[32];
+
+    _sntprintf_s(dateTime, _countof(dateTime), _TRUNCATE, TEXT("%04d-%02d-%02d %02d:%02d:%02d"),
+        lpShot->systemtime.wYear, lpShot->systemtime.wMonth, lpShot->systemtime.wDay,
+        lpShot->systemtime.wHour, lpShot->systemtime.wMinute, lpShot->systemtime.wSecond);
+    WriteJSONLiteral(lpWriter, "{\"date_time\":");
+    WriteJSONString(lpWriter, dateTime);
+    WriteJSONLiteral(lpWriter, ",\"computer\":");
+    WriteJSONString(lpWriter, lpShot->lpszComputerName);
+    WriteJSONLiteral(lpWriter, ",\"username\":");
+    WriteJSONString(lpWriter, lpShot->lpszUserName);
+    WriteJSONLiteral(lpWriter, "}");
+}
+
+static VOID WriteJSONPart(JSONWRITER* lpWriter, const char* name, DWORD count, DWORD action, LPCOMPRESULT lpCR)
+{
+    char number[32];
+    BOOL firstEntry = TRUE;
+
+    sprintf_s(number, sizeof(number), "%lu", (unsigned long)count);
+    WriteJSONLiteral(lpWriter, "\"");
+    WriteJSONLiteral(lpWriter, name);
+    WriteJSONLiteral(lpWriter, "\":{\"count\":");
+    WriteJSONLiteral(lpWriter, number);
+    WriteJSONLiteral(lpWriter, ",\"entries\":[");
+    for (; NULL != lpCR; lpCR = lpCR->lpNextCR) {
+        LPTSTR strings[MAX_RESULT_STRINGS];
+        size_t countStrings = 0, i;
+        BOOL firstString = TRUE;
+
+        if (NULL != lpCR->lpContentOld) {
+            countStrings = ResultToString(strings, countStrings, action, lpCR->lpContentOld, FALSE);
+        }
+        if (NULL != lpCR->lpContentNew) {
+            countStrings = ResultToString(strings, countStrings, action, lpCR->lpContentNew, TRUE);
+        }
+        if (!firstEntry) WriteJSONLiteral(lpWriter, ",");
+        firstEntry = FALSE;
+        WriteJSONLiteral(lpWriter, "{\"lines\":[");
+        for (i = 0; i < countStrings; i++) {
+            if (NULL == strings[i]) continue;
+            if (!firstString) WriteJSONLiteral(lpWriter, ",");
+            firstString = FALSE;
+            WriteJSONString(lpWriter, strings[i]);
+            MYFREE(strings[i]);
+        }
+        WriteJSONLiteral(lpWriter, "]}");
+    }
+    WriteJSONLiteral(lpWriter, "]}");
+}
+
+BOOL WriteJSONReport(LPCTSTR lpszFileName, LPCTSTR lpszComment)
+{
+    JSONWRITER writer;
+    char total[32];
+    BOOL closeSuccess;
+
+    writer.hOutput = CreateFile(lpszFileName, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (INVALID_HANDLE_VALUE == writer.hOutput) return FALSE;
+    writer.fSuccess = TRUE;
+    WriteJSONLiteral(&writer, "{\"comment\":");
+    WriteJSONString(&writer, lpszComment);
+    WriteJSONLiteral(&writer, ",\"shots\":[");
+    WriteJSONShot(&writer, CompareResult.lpShot1);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONShot(&writer, CompareResult.lpShot2);
+    sprintf_s(total, sizeof(total), "%lu", (unsigned long)CompareResult.stcChanged.cAll);
+    WriteJSONLiteral(&writer, "],\"total_changes\":");
+    WriteJSONLiteral(&writer, total);
+    WriteJSONLiteral(&writer, ",\"changes\":{");
+    WriteJSONPart(&writer, "keys_deleted", CompareResult.stcDeleted.cKeys, KEYDEL, CompareResult.stCRHeads.lpCRKeyDeleted);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "keys_added", CompareResult.stcAdded.cKeys, KEYADD, CompareResult.stCRHeads.lpCRKeyAdded);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "values_deleted", CompareResult.stcDeleted.cValues, VALDEL, CompareResult.stCRHeads.lpCRValDeleted);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "values_added", CompareResult.stcAdded.cValues, VALADD, CompareResult.stCRHeads.lpCRValAdded);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "values_modified", CompareResult.stcModified.cValues, VALMODI, CompareResult.stCRHeads.lpCRValModified);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "directories_deleted", CompareResult.stcDeleted.cDirs, DIRDEL, CompareResult.stCRHeads.lpCRDirDeleted);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "directories_added", CompareResult.stcAdded.cDirs, DIRADD, CompareResult.stCRHeads.lpCRDirAdded);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "directories_modified", CompareResult.stcModified.cDirs, DIRMODI, CompareResult.stCRHeads.lpCRDirModified);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "files_deleted", CompareResult.stcDeleted.cFiles, FILEDEL, CompareResult.stCRHeads.lpCRFileDeleted);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "files_added", CompareResult.stcAdded.cFiles, FILEADD, CompareResult.stCRHeads.lpCRFileAdded);
+    WriteJSONLiteral(&writer, ",");
+    WriteJSONPart(&writer, "files_modified", CompareResult.stcModified.cFiles, FILEMODI, CompareResult.stCRHeads.lpCRFileModified);
+    WriteJSONLiteral(&writer, "}}\r\n");
+    closeSuccess = CloseHandle(writer.hOutput);
+    if (!writer.fSuccess || !closeSuccess) {
+        DeleteFile(lpszFileName);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 VOID WriteTableHead(LPTSTR lpszText, DWORD nCount, BOOL fAsHTML)
 {
     TCHAR szCount[17];
@@ -74,19 +297,26 @@ VOID WriteTableHead(LPTSTR lpszText, DWORD nCount, BOOL fAsHTML)
         WriteFile(hFile, lpszHTMLTd1Begin, (DWORD)(_tcslen(lpszHTMLTd1Begin) * sizeof(TCHAR)), &NBW, NULL);
     }
     else {
-        WriteFile(hFile, lpszTextLine, (DWORD)(_tcslen(lpszTextLine) * sizeof(TCHAR)), &NBW, NULL);
+        WriteTStrAsUTF8(lpszTextLine);
     }
 
-    WriteFile(hFile, lpszText, (DWORD)(_tcslen(lpszText) * sizeof(TCHAR)), &NBW, NULL);
-    WriteFile(hFile, TEXT(" "), (DWORD)(1 * sizeof(TCHAR)), &NBW, NULL);
-    WriteFile(hFile, szCount, (DWORD)(_tcslen(szCount) * sizeof(TCHAR)), &NBW, NULL);
+    if (fAsHTML) {
+        WriteFile(hFile, lpszText, (DWORD)(_tcslen(lpszText) * sizeof(TCHAR)), &NBW, NULL);
+        WriteFile(hFile, TEXT(" "), (DWORD)(1 * sizeof(TCHAR)), &NBW, NULL);
+        WriteFile(hFile, szCount, (DWORD)(_tcslen(szCount) * sizeof(TCHAR)), &NBW, NULL);
+    }
+    else {
+        WriteTStrAsUTF8(lpszText);
+        WriteTStrAsUTF8(TEXT(" "));
+        WriteTStrAsUTF8(szCount);
+    }
 
     if (fAsHTML) {
         WriteFile(hFile, lpszHTMLTd1End, (DWORD)(_tcslen(lpszHTMLTd1End) * sizeof(TCHAR)), &NBW, NULL);
         WriteFile(hFile, lpszHTMLTableEnd, (DWORD)(_tcslen(lpszHTMLTableEnd) * sizeof(TCHAR)), &NBW, NULL);
     }
     else {
-        WriteFile(hFile, lpszTextLine, (DWORD)(_tcslen(lpszTextLine) * sizeof(TCHAR)), &NBW, NULL);
+        WriteTStrAsUTF8(lpszTextLine);
     }
 }
 
@@ -102,7 +332,6 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
     DWORD cbHTMLSpan2;
     DWORD cbHTMLSpanEnd;
     DWORD cbHTML_BR;
-    DWORD cbCRLF;
     size_t i;
     LPTSTR rgszResultStrings[MAX_RESULT_STRINGS];
     size_t iResultStringsMac;
@@ -111,7 +340,6 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
     cbHTMLSpan2 = 0;
     cbHTMLSpanEnd = 0;
     cbHTML_BR = 0;
-    cbCRLF = 0;
 
     if (fAsHTML) {
         WriteFile(hFile, lpszHTMLTableBegin, (DWORD)(_tcslen(lpszHTMLTableBegin) * sizeof(TCHAR)), &NBW, NULL);
@@ -122,9 +350,6 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
             cbHTMLSpanEnd = (DWORD)(_tcslen(lpszHTMLSpanEnd) * sizeof(TCHAR));
         }
         cbHTML_BR = (DWORD)(_tcslen(lpszHTML_BR) * sizeof(TCHAR));
-    }
-    else {
-        cbCRLF = (DWORD)(_tcslen(lpszCRLF) * sizeof(TCHAR));
     }
 
     fColor = FALSE;
@@ -160,9 +385,20 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
                 nCharsToWrite = nCharsToGo;
                 if (HTMLWRAPLENGTH < nCharsToWrite) {
                     nCharsToWrite = HTMLWRAPLENGTH;
+#ifdef _UNICODE
+                    if (!fAsHTML && lpszResultTemp[nCharsToWrite - 1] >= 0xD800 && lpszResultTemp[nCharsToWrite - 1] <= 0xDBFF &&
+                        lpszResultTemp[nCharsToWrite] >= 0xDC00 && lpszResultTemp[nCharsToWrite] <= 0xDFFF) {
+                        nCharsToWrite--;
+                    }
+#endif
                 }
 
-                WriteFile(hFile, lpszResultTemp, (DWORD)(nCharsToWrite * sizeof(TCHAR)), &NBW, NULL);
+                if (fAsHTML) {
+                    WriteFile(hFile, lpszResultTemp, (DWORD)(nCharsToWrite * sizeof(TCHAR)), &NBW, NULL);
+                }
+                else {
+                    WriteTStrCountAsUTF8(lpszResultTemp, nCharsToWrite);
+                }
                 lpszResultTemp += nCharsToWrite;
                 nCharsToGo -= nCharsToWrite;
 
@@ -174,7 +410,7 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
                     WriteFile(hFile, lpszHTML_BR, cbHTML_BR, &NBW, NULL);
                 }
                 else {
-                    WriteFile(hFile, lpszCRLF, cbCRLF, &NBW, NULL);
+                    WriteTStrAsUTF8(lpszCRLF);
                 }
             }
             MYFREE(rgszResultStrings[i]);
@@ -186,7 +422,7 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
                 WriteFile(hFile, lpszHTML_BR, cbHTML_BR, &NBW, NULL);
             }
             else {
-                WriteFile(hFile, lpszCRLF, cbCRLF, &NBW, NULL);
+                WriteTStrAsUTF8(lpszCRLF);
             }
         }
 
@@ -196,7 +432,7 @@ VOID WritePart(DWORD nActionType, LPCOMPRESULT lpStartCR, BOOL fAsHTML, BOOL fUs
                 WriteFile(hFile, lpszHTML_BR, cbHTML_BR, &NBW, NULL);
             }
             else {
-                WriteFile(hFile, lpszCRLF, cbCRLF, &NBW, NULL);
+                WriteTStrAsUTF8(lpszCRLF);
             }
         }
 
@@ -231,16 +467,27 @@ VOID WriteTitle(LPTSTR lpszTitle, LPTSTR lpszValue, BOOL fAsHTML)
         WriteFile(hFile, lpszHTMLTd1Begin, (DWORD)(_tcslen(lpszHTMLTd1Begin) * sizeof(TCHAR)), &NBW, NULL);
     }
 
-    WriteFile(hFile, lpszTitle, (DWORD)(_tcslen(lpszTitle) * sizeof(TCHAR)), &NBW, NULL);
-    WriteFile(hFile, TEXT(" "), (DWORD)(1 * sizeof(TCHAR)), &NBW, NULL);
-    WriteFile(hFile, lpszValue, (DWORD)(_tcslen(lpszValue) * sizeof(TCHAR)), &NBW, NULL);
+    if (fAsHTML) {
+        WriteFile(hFile, lpszTitle, (DWORD)(_tcslen(lpszTitle) * sizeof(TCHAR)), &NBW, NULL);
+        WriteFile(hFile, TEXT(" "), (DWORD)(_tcslen(TEXT(" ")) * sizeof(TCHAR)), &NBW, NULL);
+        WriteFile(hFile, lpszValue, (DWORD)(_tcslen(lpszValue) * sizeof(TCHAR)), &NBW, NULL);
+    }
+    else {
+        // write title and value as UTF-8/ANSI for text output
+        WriteTStrAsUTF8(lpszTitle);
+        {
+            const char sp = ' ';
+            WriteFile(hFile, &sp, 1, &NBW, NULL);
+        }
+        WriteTStrAsUTF8(lpszValue);
+    }
 
     if (fAsHTML) {
         WriteFile(hFile, lpszHTMLTd1End, (DWORD)(_tcslen(lpszHTMLTd1End) * sizeof(TCHAR)), &NBW, NULL);
         WriteFile(hFile, lpszHTMLTableEnd, (DWORD)(_tcslen(lpszHTMLTableEnd) * sizeof(TCHAR)), &NBW, NULL);
     }
     else {
-        WriteFile(hFile, lpszCRLF, (DWORD)(_tcslen(lpszCRLF) * sizeof(TCHAR)), &NBW, NULL);
+        WriteTStrAsUTF8(lpszCRLF);
     }
 }
 
